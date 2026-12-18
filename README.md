@@ -2,7 +2,11 @@
 
 The GitOps pipeline and public edge behind my self-hosted services. Every change is a pull request, every deploy is tested, and a failed deploy rolls itself back.
 
-This is a cleaned-up copy of a private repository. Domains, addresses, host names and firewall exceptions are placeholders, some services are left out, and the history starts fresh. The private version is the one that runs.
+## Why this is a public copy
+
+This is a public copy of a private repository. The private one runs my home, so it holds my real domain, network addresses, firewall exceptions and personal services, and it stays private for security. I made this copy so the engineering can be read and reused without exposing any of that.
+
+Domains, addresses and host names here are placeholders, some personal services are left out, and the history starts fresh.
 
 ## How a change ships
 
