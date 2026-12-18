@@ -1,0 +1,19 @@
+# Private names for admin tools, with real Let's Encrypt certificates but answering only LAN and VPN
+# clients. Anyone else gets a 403.
+(home_only) {
+	@outside not remote_ip 192.0.2.0/24 100.64.0.0/10
+	respond @outside "Not available outside the home network" 403
+	import access_log home
+}
+
+# central logs (Grafana)
+logs.home.example.com {
+	import home_only
+	reverse_proxy 192.0.2.10:3020
+}
+
+# LLM traces (Langfuse)
+langfuse.home.example.com {
+	import home_only
+	reverse_proxy 192.0.2.10:3040
+}

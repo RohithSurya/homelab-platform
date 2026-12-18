@@ -1,0 +1,9 @@
+# Which stack deploys where. A push to main deploys a changed stack only when enabled=yes.
+# A stack is switched on in its own cutover PR, so merging can never start a half-moved stack.
+# stack         host     env    enabled
+immich          server   prod   yes
+nextcloud       server   prod   yes
+logging         server   prod   yes
+langfuse        server   prod   yes
+exposer         edge     prod   yes
+log-agent       edge     prod   yes

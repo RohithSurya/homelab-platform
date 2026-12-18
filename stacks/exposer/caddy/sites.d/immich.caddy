@@ -1,0 +1,9 @@
+# Immich photo library (stacks/immich, on the server).
+# The access log is not optional: the fail2ban `immich` jail and CrowdSec read it.
+immich.example.com {
+	import geo_filter
+	import waf
+	import security_headers
+	import access_log immich
+	reverse_proxy 192.0.2.10:2283
+}

@@ -1,0 +1,13 @@
+# Photo apps produce bursts of harmless 404s (thumbnails of deleted assets). Without this,
+# crowdsecurity/http-probing reads such a burst as a scan and bans a real, logged-in user: a replay
+# of two months of Caddy logs caught exactly that.
+#
+# The second rule drops requests Caddy's geo filter already refused (403 + X-Blocked-By: geo). They
+# never reach an app, and counting them would turn a readable 403 page into a silent firewall ban.
+name: local/edge-apps-whitelist
+description: "Ignore expected 404s from the photo app and geo-filter 403s"
+whitelist:
+  reason: "expected app 404s + geo-filter 403s"
+  expression:
+    - evt.Meta.service == 'http' && evt.Meta.http_status == '404' && evt.Meta.target_fqdn == 'immich.example.com' && evt.Meta.http_path startsWith '/api/assets/'
+    - evt.Meta.service == 'http' && evt.Meta.http_status == '403' && 'geo' in (get(evt.Unmarshaled.caddy.resp_headers, 'X-Blocked-By') ?? [])

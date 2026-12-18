@@ -1,0 +1,155 @@
+---
+name: exposer
+# The public edge: owns :80/:443, TLS (Let's Encrypt), the country filter, the WAF and bans.
+# Deliberately separate from the application stacks, so restarting one of them never takes TLS
+# offline, and exposing a new service means adding one file to caddy/sites.d/.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ── Caddy: TLS terminator + reverse proxy ────────────────────────────────────
+  # Vhosts live one-per-file in caddy/sites.d/ (imported by caddy/Caddyfile).
+  # TLS: automatic Let's Encrypt. Only :443 is forwarded, so issuance
+  # happens over TLS-ALPN-01 on :443 (Caddy falls back to it automatically).
+  #
+  # Built locally: stock Caddy + the country filter + WAF plugins + a baked DB-IP database
+  # (caddy/image/Dockerfile; the Caddy version is the FROM tags there, which Renovate bumps).
+  caddy:
+    build: ./caddy/image
+    image: caddy-geo-local
+    container_name: caddy
+    network_mode: host                           # owns host :80/:443
+    init: true                                   # reaps the geoip refresher's children (wget, gunzip)
+    environment:
+      # Countries the public vhosts accept (ISO codes, space-separated). LAN + VPN always pass.
+      # Read by the Caddyfile's (geo_filter) and by `docker exec caddy geoip`.
+      - GEO_ALLOW_COUNTRIES=US
+      # Caddy's own CrowdSec bouncer key, for the WAF (crowdsec registers it as bouncer "caddy").
+      # Derived from the firewall bouncer's key instead of being a second vault secret: each
+      # bouncer needs its OWN key (LAPI tracks decision-stream progress per key, so two bouncers
+      # sharing one would miss each other's updates), and both only ever live in this .env.
+      - CROWDSEC_CADDY_BOUNCER_KEY=${CROWDSEC_BOUNCER_KEY}-caddy
+    labels:
+      - "autoheal=true"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/sites.d:/etc/caddy/sites.d:ro     # one .caddy file per exposed service
+      - ./caddy/data:/data                        # Let's Encrypt certs + ACME account (KEEP: losing this re-issues)
+      - ./caddy/config:/config                    # caddy's autosaved JSON config
+      - ./caddy/logs:/var/log/caddy               # access logs (the fail2ban immich jail tails these)
+      - ./caddy/geoip:/geoip                      # live country database (seeded from the image, refreshed monthly)
+    healthcheck:                                  # caddy admin API (localhost:2019) = process alive
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── fail2ban: brute-force blocker for the public logins ──────────────────────
+  # Runs in the host net ns with NET_ADMIN so its iptables bans take effect on the
+  # host's INPUT chain, where inbound :443 actually lands.
+  #
+  # It reads Caddy's access logs, read-only.
+  fail2ban:
+    container_name: fail2ban
+    image: crazymax/fail2ban:1.1.1                # pinned
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      - TZ=America/New_York
+    volumes:
+      - ./fail2ban:/data                                            # jail.d/ filter.d/ + f2b state db
+      - ./caddy/logs:/var/log/caddy:ro                              # caddy access log (immich jail)
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── CrowdSec: behaviour detection + community IP blocklist ───────────────────
+  # Complements fail2ban rather than replacing it: fail2ban bans on failed LOGINS
+  # read from each app's own log; CrowdSec reads Caddy's access logs for scans,
+  # probes and CVE attempts, and pulls the community blocklist of known-bad IPs.
+  # This container only DECIDES. crowdsec-bouncer below is what drops packets.
+  # It is also the WAF's brain: its AppSec component (crowdsec/acquis.d/appsec.yaml) answers
+  # Caddy's per-request "allow or block?".
+  #
+  # On a normal bridge network (it needs no host access). Its API is published on
+  # loopback only so the host-net bouncer can reach it — on 8089
+  # rather than the default 8080. AppSec likewise, on loopback :7422.
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.8.3         # pinned
+    container_name: crowdsec
+    # The image's entrypoint, wrapped: hub-refresh upgrades the hub items (the WAF's
+    # virtual-patching rules above all) daily, not just at container start.
+    entrypoint: ["/bin/bash", "/usr/local/bin/hub-refresh"]
+    init: true                                   # reaps hub-refresh's children (sleep, cscli)
+    ports:
+      - "127.0.0.1:8089:8080"
+      - "127.0.0.1:7422:7422"                    # AppSec (WAF) — Caddy only
+    environment:
+      - TZ=America/New_York
+      - COLLECTIONS=crowdsecurity/caddy crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules
+      # Stop normal app traffic (404 bursts, long polls) reading as a scan.
+      - PARSERS=crowdsecurity/nextcloud-whitelist
+      - BOUNCER_KEY_firewall=${CROWDSEC_BOUNCER_KEY}
+      - BOUNCER_KEY_caddy=${CROWDSEC_BOUNCER_KEY}-caddy   # the WAF's key (see caddy above)
+    volumes:
+      - ./crowdsec/config:/etc/crowdsec                    # generated config + API credentials (gitignored)
+      - ./crowdsec/data:/var/lib/crowdsec/data             # decisions db, hub data (gitignored)
+      - ./crowdsec/acquis.d:/etc/crowdsec/acquis.d:ro      # which logs to read (tracked)
+      - ./crowdsec/parsers/edge-apps-whitelist.yaml:/etc/crowdsec/parsers/s02-enrich/edge-apps-whitelist.yaml:ro
+      - ./crowdsec/appsec-configs/waf-exceptions.yaml:/etc/crowdsec/appsec-configs/waf-exceptions.yaml:ro   # WAF rules switched off
+      - ./crowdsec/hub-refresh:/usr/local/bin/hub-refresh:ro
+      - ./caddy/logs:/var/log/caddy:ro
+    healthcheck:
+      test: ["CMD", "cscli", "lapi", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Enforces crowdsec's decisions: one ipset-backed DROP rule on the host's INPUT
+  # chain, same reason as fail2ban for host net + NET_ADMIN. Built locally because
+  # CrowdSec ships this bouncer as a release binary only (see the Dockerfile).
+  # Stopping this container removes its rule and ipsets, i.e. unblocks everything.
+  crowdsec-bouncer:
+    build: ./crowdsec/bouncer
+    image: crowdsec-firewall-bouncer-local:v0.0.36
+    container_name: crowdsec-bouncer
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      - CROWDSEC_BOUNCER_KEY=${CROWDSEC_BOUNCER_KEY}
+    volumes:
+      - ./crowdsec/bouncer/crowdsec-firewall-bouncer.yaml:/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml:ro
+    depends_on:
+      crowdsec:
+        condition: service_healthy
+    logging: *default-logging
+    restart: unless-stopped
+
+  # autoheal restarts any container labelled autoheal=true that reports "unhealthy" (a hung app that
+  # `restart: unless-stopped` can't catch). It matches by label across compose projects.
+  autoheal:
+    # Not pinned, deliberately: the newest version tag is years old, while :latest is still rebuilt.
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    environment:
+      - TZ=America/New_York
+      - AUTOHEAL_CONTAINER_LABEL=autoheal          # only watch containers labelled autoheal=true
+      - AUTOHEAL_INTERVAL=15                        # check health every 15s
+      - AUTOHEAL_START_PERIOD=60                    # give a fresh container 60s before acting
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging: *default-logging
+    restart: unless-stopped

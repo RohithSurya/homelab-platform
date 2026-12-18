@@ -1,0 +1,102 @@
+name: next-cloud   # pinned: volume names must not depend on the checkout folder
+
+services:
+  db:
+    image: mariadb:10.11.20          # pinned; majors/minors stepped deliberately
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: >-
+      --transaction-isolation=READ-COMMITTED
+      --log-bin=ROW
+    volumes:
+      - db_data:/var/lib/mysql
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MYSQL_DATABASE}
+      MARIADB_USER: ${MYSQL_USER}
+      MARIADB_PASSWORD: ${MYSQL_PASSWORD}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8.12.2-alpine3.23   # pinned
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
+  app:
+    image: nextcloud:35.0-apache     # pinned. NEXTCLOUD CANNOT SKIP A MAJOR: 34 -> 35 -> 36, one at a time
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"                           # autoheal restarts it if unhealthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost/status.php"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    ports:
+      # Reached publicly only via the exposer stack's Caddy -> ../exposer/caddy/sites.d/nextcloud.caddy.
+      - "8081:80"
+    volumes:
+      - nextcloud_app:/var/www/html
+      - ${NEXTCLOUD_DATA:-./data}:/var/www/html/data
+    environment:
+      MYSQL_HOST: db
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      REDIS_HOST: redis
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER}
+      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD}
+      NEXTCLOUD_TRUSTED_DOMAINS: "nextcloud.example.com localhost"
+      TRUSTED_PROXIES: "${NC_TRUSTED_PROXIES:-127.0.0.1}"
+      OVERWRITEPROTOCOL: https
+      OVERWRITEHOST: nextcloud.example.com
+      OVERWRITECONDADDR: "${NC_OVERWRITECONDADDR:-^127\\.0\\.0\\.1$$}"
+      PHP_MEMORY_LIMIT: 1G
+      PHP_UPLOAD_LIMIT: 16G
+
+  # Background jobs (mode "cron"): the image's /cron.sh runs cron.php as www-data every 5 min.
+  # Replaces a crontab line on the host, so the stack
+  # carries its own scheduler wherever it runs.
+  cron:
+    image: nextcloud:35.0-apache     # same image as app
+    restart: unless-stopped
+    entrypoint: /cron.sh
+    volumes:
+      - nextcloud_app:/var/www/html
+      - ${NEXTCLOUD_DATA:-./data}:/var/www/html/data
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  db_data:
+  nextcloud_app:

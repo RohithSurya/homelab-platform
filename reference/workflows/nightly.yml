@@ -1,0 +1,49 @@
+# REFERENCE COPY: kept outside .github/workflows so it never runs here. It needs self-hosted runners,
+# which belong with a private repository only (a fork's pull request could run code on them).
+name: nightly
+# Every night on the server: back up each enabled stack (databases + app state, deploy/backup.sh),
+# then mirror the photos, files and backup folder to the edge machine (deploy/mirror.sh), so one
+# failed disk can't lose them. ntfy only on failure.
+on:
+  schedule:
+    - cron: "0 8 * * *"         # GitHub cron is UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: [self-hosted, server]
+    timeout-minutes: 240
+    steps:
+      - name: clear the workspace as root
+        # A `docker compose up` run inside the workspace leaves root-owned bind-mount folders that
+        # checkout (uid 1000) can't delete -- every later run then fails at checkout.
+        run: docker run --rm --network none --entrypoint find -v "${GITHUB_WORKSPACE:?}:/w" homelab-runner:latest /w -mindepth 1 -delete
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: back up enabled stacks on this host
+        run: |
+          set -euo pipefail
+          . deploy/lib.sh
+          awk -v h="$HOMELAB_HOST" '$0 !~ /^#/ && $2==h && $4=="yes" {print $1}' deploy/targets |
+          while read -r s; do
+            deploy/backup.sh "$s" "$DEPLOY_BASE/$s" nightly
+          done
+      - name: mirror to the edge machine
+        run: deploy/mirror.sh
+      - name: notify on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout may be what failed: fetch lib.sh + envvault.py on their own so the alert still goes out
+          [ -f deploy/lib.sh ] || { rm -rf "$RUNNER_TEMP/notify" &&
+            git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "$RUNNER_TEMP/notify" &&
+            cd "$RUNNER_TEMP/notify"; }
+          . deploy/lib.sh
+          notify "NIGHTLY BACKUP FAILED" "The nightly backup/mirror on $HOMELAB_HOST failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" high

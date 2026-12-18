@@ -1,0 +1,45 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":dependencyDashboard", "helpers:pinGitHubActionDigestsToSemver"],
+  "description": "Reference copy. Updates arrive as pull requests. Minor and patch updates merge themselves once CI passes; majors and one-way migrations wait for a person.",
+  "packageRules": [
+    {
+      "description": "Caddy: the builder and runtime images must move in one pull request",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["caddy"],
+      "groupName": "caddy"
+    },
+    {
+      "description": "Nextcloud can't skip a major: one major per pull request",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["nextcloud"],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)-apache$",
+      "separateMultipleMajor": true
+    },
+    {
+      "description": "MariaDB stays on the 10.11 LTS line; a new LTS is a deliberate move",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["mariadb"],
+      "allowedVersions": "/^10\\.11\\./"
+    },
+    {
+      "description": "Postgres stays on 17: a major needs pg_upgrade and a new volume layout",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "allowedVersions": "/^17\\./"
+    },
+    {
+      "description": "Minor and patch updates merge themselves once CI passes",
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false
+    },
+    {
+      "description": "0.x: a minor bump may break, so it stays manual",
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "/^v?0\\./",
+      "automerge": false
+    }
+  ]
+}
